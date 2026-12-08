@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
 	"math"
 	"os"
@@ -396,5 +397,94 @@ func TestSVGPreview(t *testing.T) {
 	}
 	if e := b.activeEditor(); e == nil || e.preview == nil || e.preview.src == nil {
 		t.Fatalf("restored %v", b.activeTab())
+	}
+}
+
+func writeGIF(t testing.TB, path string, w, h int, colors []color.RGBA, delay, loopCount int) {
+	t.Helper()
+	g := &gif.GIF{
+		LoopCount: loopCount,
+		Config:    image.Config{Width: w, Height: h},
+	}
+	for _, c := range colors {
+		pal := color.Palette{color.Transparent, c}
+		img := image.NewPaletted(image.Rect(0, 0, w, h), pal)
+		for i := range img.Pix {
+			img.Pix[i] = 1
+		}
+		g.Image = append(g.Image, img)
+		g.Delay = append(g.Delay, delay)
+		g.Disposal = append(g.Disposal, gif.DisposalNone)
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := gif.EncodeAll(f, g); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAnimatedGIFPlaysInViewer(t *testing.T) {
+	hs := newHarness(t, true)
+	a := hs.a
+	path := hs.path("anim.gif")
+	writeGIF(t, path, 40, 30, []color.RGBA{
+		{220, 40, 40, 255},
+		{40, 200, 80, 255},
+	}, 3, 0)
+	a.openFile(path, true)
+	hs.until("the gif", func() bool { v := a.activeViewer(); return v != nil && v.anim != nil })
+	v := a.activeViewer()
+	if len(v.anim.frames) != 2 || v.w != 40 || v.h != 30 {
+		t.Fatalf("got %d frames %v×%v", len(v.anim.frames), v.w, v.h)
+	}
+	hs.until("frame 1", func() bool { return v.animFrame == 1 && v.src == v.anim.frames[1].bitmap })
+	hs.until("loop to frame 0", func() bool { return v.animFrame == 0 && v.src == v.anim.frames[0].bitmap })
+
+	// Splitting shares the decoded frames and animates independently.
+	a.run("view.splitRight")
+	hs.settle()
+	v2 := a.cols[1].tab().view
+	if v2 == nil || v2.anim != v.anim {
+		t.Fatalf("split viewer did not share decoded frames")
+	}
+
+	// Closing the tab stops its animation timer.
+	a.run("file.close")
+	if v2.animTimer != nil {
+		t.Fatal("closing tab left animation timer running")
+	}
+}
+
+func TestAnimatedGIFOneShotAndStatic(t *testing.T) {
+	hs := newHarness(t, true)
+	a := hs.a
+
+	once := hs.path("once.gif")
+	writeGIF(t, once, 24, 24, []color.RGBA{
+		{200, 50, 50, 255},
+		{50, 50, 200, 255},
+	}, 2, -1)
+	a.openFile(once, true)
+	hs.until("one-shot done", func() bool {
+		v := a.activeViewer()
+		return v != nil && v.animDone
+	})
+	v := a.activeViewer()
+	if v.animFrame != 1 || v.animTimer != nil {
+		t.Fatalf("one-shot ended at frame %d, timer %v", v.animFrame, v.animTimer)
+	}
+
+	still := hs.path("still.gif")
+	writeGIF(t, still, 24, 24, []color.RGBA{{100, 120, 140, 255}}, 10, 0)
+	a.openFile(still, true)
+	hs.until("static gif", func() bool {
+		v := a.activeViewer()
+		return v != nil && v.path == still && v.src != nil
+	})
+	if v := a.activeViewer(); v.anim != nil {
+		t.Fatal("single-frame gif should not allocate animation state")
 	}
 }

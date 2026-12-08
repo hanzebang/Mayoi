@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"io"
 	"math"
 	"os"
@@ -42,6 +43,23 @@ func isSVG(d *document) bool {
 // maxBitmapSide is the longest side of a bitmap drawn: a larger picture
 // is scaled down to it as it is decoded, as textures have a limit.
 const maxBitmapSide = 8192
+
+// maxAnimBytes caps the total decoded RGBA memory of an animated GIF's
+// frames; larger animations are scaled down to fit within this budget.
+const maxAnimBytes = 128 << 20
+
+// animFrame is one composed frame of an animated image and how long it shows.
+type animFrame struct {
+	bitmap *ui.Bitmap
+	delay  time.Duration
+}
+
+// animatedImage holds the decoded, composed frames of an animated GIF.
+// It is immutable after decoding so split tabs can share it.
+type animatedImage struct {
+	frames    []animFrame
+	loopCount int // 0: forever, <0: once, >0: loopCount repeats after the first pass
+}
 
 // maxSVGSide is the longest side an SVG is drawn at, in DIPs: MyGo draws
 // an SVG whole, and not past 4096 pixels, which is this on a 2× display.
@@ -80,6 +98,16 @@ type viewer struct {
 	// loading counts the reads of the file, so that an older one coming
 	// late is dropped.
 	loading int
+
+	// anim is the composed frames of an animated GIF, shared across split
+	// tabs. The remaining anim* fields drive playback while the viewer is
+	// visible on screen.
+	anim      *animatedImage
+	animFrame int
+	animLoops int
+	animDone  bool
+	animShown bool
+	animTimer *time.Timer
 
 	// doc is the document an SVG or Markdown preview shows, version the
 	// version of its text parsed last, and wait the timer of a parse after
@@ -122,7 +150,7 @@ func (a *app) loadImage(v *viewer) {
 	n, path := v.loading, v.path
 	bg.Go(func() {
 		defer recoverCrash()
-		bm, w, h, size, err := decodeImage(path)
+		bm, anim, w, h, size, err := decodeImage(path)
 		a.post(func() {
 			if v.loading != n {
 				return
@@ -143,23 +171,117 @@ func (a *app) loadImage(v *viewer) {
 			if bw, bh := bm.Size(); bw == w && bh == h {
 				bm.Pixelated()
 			}
+			v.stopAnim()
+			v.anim, v.animFrame, v.animLoops, v.animDone = anim, 0, 0, false
 			v.src, v.w, v.h = bm, float32(w), float32(h)
 		})
 	})
 }
 
 // decodeImage reads an image file into a bitmap, at most maxBitmapSide
-// on a side, and returns its own size.
-func decodeImage(path string) (bm *ui.Bitmap, w, h int, size int64, err error) {
+// on a side, and returns its own size. For a multi-frame GIF, anim holds
+// the composed frames and bm is its first frame.
+func decodeImage(path string) (bm *ui.Bitmap, anim *animatedImage, w, h int, size int64, err error) {
 	data, err := readImage(path)
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return nil, nil, 0, 0, 0, err
+	}
+	if isGIFData(data) {
+		if anim, w, h, err = decodeAnimatedGIF(data); err == nil && anim != nil {
+			return anim.frames[0].bitmap, anim, w, h, int64(len(data)), nil
+		}
 	}
 	bm, w, h, err = decodeImageData(data)
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return nil, nil, 0, 0, 0, err
 	}
-	return bm, w, h, int64(len(data)), nil
+	return bm, nil, w, h, int64(len(data)), nil
+}
+
+func isGIFData(data []byte) bool {
+	return len(data) >= 6 && (bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a")))
+}
+
+// decodeAnimatedGIF decodes a multi-frame GIF into composed bitmaps.
+// It returns a nil animatedImage when the GIF has at most one frame so
+// static GIFs take the regular single-bitmap path.
+func decodeAnimatedGIF(data []byte) (anim *animatedImage, w, h int, err error) {
+	g, err := gif.DecodeAll(bytes.NewReader(data))
+	if err != nil || len(g.Image) <= 1 {
+		return nil, 0, 0, err
+	}
+	w, h = g.Config.Width, g.Config.Height
+	if w <= 0 || h <= 0 {
+		b := g.Image[0].Bounds()
+		w, h = b.Dx(), b.Dy()
+	}
+	if w <= 0 || h <= 0 {
+		return nil, 0, 0, errors.New(locales.ErrImageEmpty())
+	}
+
+	bw, bh := w, h
+	if side := max(bw, bh); side > maxBitmapSide {
+		s := float64(maxBitmapSide) / float64(side)
+		bw = max(1, int(float64(bw)*s))
+		bh = max(1, int(float64(bh)*s))
+	}
+	if total := int64(len(g.Image)) * int64(bw) * int64(bh) * 4; total > maxAnimBytes {
+		s := math.Sqrt(float64(maxAnimBytes) / float64(total))
+		bw = max(1, int(float64(bw)*s))
+		bh = max(1, int(float64(bh)*s))
+	}
+
+	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
+	frames := make([]animFrame, len(g.Image))
+	scaled := bw != w || bh != h
+	for i, src := range g.Image {
+		var disp byte
+		if i < len(g.Disposal) {
+			disp = g.Disposal[i]
+		}
+		var prev []byte
+		if disp == gif.DisposalPrevious {
+			prev = bytes.Clone(canvas.Pix)
+		}
+		xdraw.Draw(canvas, src.Bounds(), src, src.Bounds().Min, xdraw.Over)
+
+		var frameImg *image.RGBA
+		if scaled {
+			frameImg = image.NewRGBA(image.Rect(0, 0, bw, bh))
+			xdraw.ApproxBiLinear.Scale(frameImg, frameImg.Bounds(), canvas, canvas.Bounds(), xdraw.Src, nil)
+		} else {
+			frameImg = &image.RGBA{
+				Pix:    bytes.Clone(canvas.Pix),
+				Stride: canvas.Stride,
+				Rect:   canvas.Rect,
+			}
+		}
+		bm := ui.NewBitmap(frameImg)
+		if !scaled {
+			bm.Pixelated()
+		}
+
+		d := 0
+		if i < len(g.Delay) {
+			d = g.Delay[i]
+		}
+		// Match browser behavior: 0 and 10ms delays clamp to 100ms.
+		if d <= 1 {
+			d = 10
+		}
+		frames[i] = animFrame{
+			bitmap: bm,
+			delay:  time.Duration(d) * 10 * time.Millisecond,
+		}
+
+		switch disp {
+		case gif.DisposalBackground:
+			xdraw.Draw(canvas, src.Bounds(), image.Transparent, image.Point{}, xdraw.Src)
+		case gif.DisposalPrevious:
+			copy(canvas.Pix, prev)
+		}
+	}
+	return &animatedImage{frames: frames, loopCount: g.LoopCount}, w, h, nil
 }
 
 // decodeImageData decodes an image into a bitmap, at most maxBitmapSide
@@ -308,12 +430,62 @@ func (a *app) followMermaid(v *viewer) {
 	v.wait = time.AfterFunc(svgDelay, func() { a.post(draw) })
 }
 
+// stopAnim stops the animation timer of a GIF viewer.
+func (v *viewer) stopAnim() {
+	if v.animTimer != nil {
+		v.animTimer.Stop()
+		v.animTimer = nil
+	}
+	v.animShown = false
+}
+
+// scheduleAnim arms the timer for the current GIF frame.
+func (a *app) scheduleAnim(v *viewer) {
+	if v.anim == nil || v.animDone || v.animTimer != nil || a.loadsClosed {
+		return
+	}
+	n := v.loading
+	delay := v.anim.frames[v.animFrame].delay
+	v.animTimer = time.AfterFunc(delay, func() {
+		a.post(func() { a.stepAnim(v, n) })
+	})
+}
+
+// stepAnim advances an animated GIF to its next frame if the viewer is
+// still open and was drawn since the previous tick.
+func (a *app) stepAnim(v *viewer, n int) {
+	v.animTimer = nil
+	if a.loadsClosed || v.loading != n || v.anim == nil || v.animDone {
+		return
+	}
+	if !v.animShown {
+		// Hidden tab or parked window: pause until viewerView runs again.
+		return
+	}
+	v.animShown = false
+	next := v.animFrame + 1
+	if next >= len(v.anim.frames) {
+		if v.anim.loopCount < 0 || (v.anim.loopCount > 0 && v.animLoops >= v.anim.loopCount) {
+			v.animDone = true
+			return
+		}
+		if v.anim.loopCount > 0 {
+			v.animLoops++
+		}
+		next = 0
+	}
+	v.animFrame = next
+	v.src = v.anim.frames[next].bitmap
+	a.scheduleAnim(v)
+}
+
 // stop stops what the viewer waits for, as it goes.
 func (v *viewer) stop() {
 	if v.wait != nil {
 		v.wait.Stop()
 		v.wait = nil
 	}
+	v.stopAnim()
 	v.loading++
 	if v.markdown != nil {
 		v.markdown.generation.Add(1)
@@ -495,6 +667,10 @@ func (a *app) viewerView(c *ui.Context, v *viewer, name string) {
 		}
 	case v.doc != nil:
 		a.followSVG(v)
+	}
+	if v.anim != nil {
+		v.animShown = true
+		a.scheduleAnim(v)
 	}
 	b := v.pane.Bounds(c)
 	v.paneW, v.paneH = b.W, b.H

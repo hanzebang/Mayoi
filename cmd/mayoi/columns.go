@@ -928,6 +928,10 @@ func (a *app) split(down bool) {
 		// The same picture, fitted afresh.
 		v := newImageViewer(t.view.path)
 		v.src, v.w, v.h, v.size, v.err, v.loaded = t.view.src, t.view.w, t.view.h, t.view.size, t.view.err, t.view.loaded
+		v.anim = t.view.anim
+		if v.anim != nil {
+			v.src = v.anim.frames[0].bitmap
+		}
 		a.addTab(nc, 0, &colTab{view: v})
 		a.activate(nc, 0, true)
 		return

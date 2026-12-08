@@ -112,6 +112,45 @@ func TestParseLiveBlocks(t *testing.T) {
 	}
 }
 
+func TestParseLiveHTMLImages(t *testing.T) {
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, "pic.png")
+	writePNG(t, imgPath, 40, 20)
+	mdPath := filepath.Join(dir, "README.md")
+
+	src := "<div align=\"center\">\n\n<img src=\"pic.png\" alt=\"Logo\" width=\"40\" />\n\n</div>\n\n" +
+		"<div align=\"center\">\n  <img src=\"pic.png\" width=\"20\" />\n  <br />\n  <sub>caption</sub>\n</div>\n\n" +
+		"<!-- <img src=\"pic.png\" /> -->\n\n" +
+		"inline <img src=\"pic.png\" width=\"16\" /> here\n"
+
+	doc := parseLive(src, mdPath, dir, true, &markdownCache{images: map[string]markdownInline{}})
+	r := []rune(src)
+	var blocks []string
+	for _, b := range doc.blocks {
+		blocks = append(blocks, string(r[b.start:b.end]))
+		if len(b.blocks) == 0 {
+			t.Errorf("html block %q rendered nothing", string(r[b.start:b.end]))
+		}
+	}
+	wantBlocks := []string{
+		`<img src="pic.png" alt="Logo" width="40" />`,
+		"<div align=\"center\">\n  <img src=\"pic.png\" width=\"20\" />\n  <br />\n  <sub>caption</sub>\n</div>",
+	}
+	if fmt.Sprint(blocks) != fmt.Sprint(wantBlocks) {
+		t.Fatalf("html blocks = %q, want %q", blocks, wantBlocks)
+	}
+
+	var inlineImg *livePicture
+	for _, sp := range doc.spans {
+		if sp.kind == liveObject && sp.obj == objImage && sp.drawn != nil {
+			inlineImg = sp.drawn
+		}
+	}
+	if inlineImg == nil || inlineImg.image.bitmap == nil || inlineImg.image.w != 16 || inlineImg.image.h != 8 {
+		t.Fatalf("inline html img = %+v, want 16×8 bitmap", inlineImg)
+	}
+}
+
 // The spans of a parse follow the edits made since: those before stay,
 // those after move, a style grows with what is typed at its end, and a
 // mark does not, so that typing after ** is not hidden.

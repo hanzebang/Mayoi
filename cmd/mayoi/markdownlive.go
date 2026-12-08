@@ -618,6 +618,10 @@ func parseLive(source string, path, root string, full bool, cache *markdownCache
 				continue
 			case *ast.RawHTML:
 				if s >= 0 {
+					if img := liveHTMLImage(src[s:e], path, root, images, cache, used); img != nil {
+						add(liveSpan{start: s, end: e, kind: liveObject, from: s, to: e, obj: objImage, drawn: img})
+						continue
+					}
 					style(s, e, liveLook{color: liveMuted})
 				}
 				continue
@@ -789,6 +793,10 @@ func parseLive(source string, path, root string, full bool, cache *markdownCache
 					e = max(e, off+x.ClosureLine.Stop)
 				}
 				if s >= 0 {
+					if full && liveHTMLBlock(src[s:e]) {
+						doc.blocks = append(doc.blocks, liveBlock{start: s, end: e, source: string(src[s:e])})
+						continue
+					}
 					style(s, e, liveLook{code: true, block: true, color: liveMuted})
 				}
 			case *ast.Blockquote:
@@ -892,6 +900,7 @@ func parseLive(source string, path, root string, full bool, cache *markdownCache
 	// it was: only those edited are parsed, and drawn, again.
 	blocks := map[string][]markdownBlock{}
 	cache.keep = true
+	var kept []liveBlock
 	for i := range doc.blocks {
 		b := &doc.blocks[i]
 		k := b.source
@@ -900,11 +909,6 @@ func parseLive(source string, path, root string, full bool, cache *markdownCache
 		}
 		b.key = k + "\x00" + strconv.Itoa(seen[k])
 		seen[k]++
-		if !b.embed {
-			// Its source, where the caret is, is code, so a table's pipes
-			// line up.
-			style(b.start, b.end, liveLook{code: true, block: true})
-		}
 		parsed, ok := cache.blocks[k]
 		if !ok {
 			parsed, ok = blocks[k]
@@ -912,12 +916,23 @@ func parseLive(source string, path, root string, full bool, cache *markdownCache
 		if !ok {
 			parsed = parseMarkdown([]byte(b.source), path, root, nil, cache)
 		}
+		if len(parsed) == 0 {
+			style(b.start, b.end, liveLook{code: true, block: true, color: liveMuted})
+			continue
+		}
+		if !b.embed {
+			// Its source, where the caret is, is code, so a table's pipes
+			// line up.
+			style(b.start, b.end, liveLook{code: true, block: true})
+		}
 		b.blocks, blocks[k] = parsed, parsed
 		b.start, b.end = runeAt(b.start), runeAt(b.end)
 		if b.list > 0 {
 			b.mark, b.text = runeAt(b.mark), runeAt(b.text)
 		}
+		kept = append(kept, *b)
 	}
+	doc.blocks = kept
 	cache.keep = false
 	// The spans by start, those that start together the larger first, so
 	// that the marks inside an element style over it.
@@ -950,6 +965,60 @@ func parseLive(source string, path, root string, full bool, cache *markdownCache
 		clear(cache.code)
 	}
 	return doc
+}
+
+// liveHTMLBlock reports whether an HTML block contains an <img> or
+// <picture> that Live Preview renders through the Reading view pipeline.
+func liveHTMLBlock(raw []byte) bool {
+	for _, t := range markdownTags(string(raw)) {
+		if !t.end && (t.name == "img" || t.name == "picture") {
+			return true
+		}
+	}
+	return false
+}
+
+// applyHTMLImageSize scales s to the width/height attributes of an <img>.
+func applyHTMLImageSize(s *markdownInline, attrs map[string]string) {
+	if s.bitmap == nil {
+		return
+	}
+	w, werr := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(attrs["width"]), "px"), 32)
+	h, herr := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(attrs["height"]), "px"), 32)
+	switch ok := werr == nil && w > 0; {
+	case ok && herr == nil && h > 0:
+		s.w, s.h = float32(w), float32(h)
+	case ok:
+		s.w, s.h = float32(w), s.h*float32(w)/s.w
+	case herr == nil && h > 0:
+		s.w, s.h = s.w*float32(h)/s.h, float32(h)
+	}
+}
+
+// liveHTMLImage returns the inline picture for a single raw <img> tag,
+// or nil when raw is not a renderable <img>.
+func liveHTMLImage(raw []byte, path, root string, images bool, cache *markdownCache, used map[string]bool) *livePicture {
+	if !images {
+		return nil
+	}
+	tags := markdownTags(string(raw))
+	if len(tags) != 1 || tags[0].name != "img" || tags[0].end {
+		return nil
+	}
+	t := tags[0]
+	dest := t.attrs["src"]
+	if dest == "" {
+		return nil
+	}
+	image := markdownPicture(cache, used, path, root, dest)
+	if image.bitmap != nil {
+		applyHTMLImageSize(&image, t.attrs)
+		return &livePicture{image: image, dest: dest}
+	}
+	if markdownFetching(dest) {
+		return &livePicture{dest: dest, loading: true}
+	}
+	return nil
 }
 
 // codeTicks counts the backticks around a code span whose text is src[s:e],

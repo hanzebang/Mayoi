@@ -984,19 +984,7 @@ func parseMarkdown(source []byte, path, root string, current func() bool, caches
 	// htmlImage is the picture of an <img>, as wide and high as it says.
 	htmlImage := func(t markdownTag, style markdownInline) markdownInline {
 		s := picture(style, t.attrs["alt"], t.attrs["src"])
-		if s.bitmap == nil {
-			return s
-		}
-		w, werr := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(t.attrs["width"]), "px"), 32)
-		h, herr := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(t.attrs["height"]), "px"), 32)
-		switch ok := werr == nil && w > 0; {
-		case ok && herr == nil && h > 0:
-			s.w, s.h = float32(w), float32(h)
-		case ok:
-			s.w, s.h = float32(w), s.h*float32(w)/s.w
-		case herr == nil && h > 0:
-			s.w, s.h = s.w*float32(h)/s.h, float32(h)
-		}
+		applyHTMLImageSize(&s, t.attrs)
 		return s
 	}
 	// anchors are those of the block being walked, which emit gives it.
